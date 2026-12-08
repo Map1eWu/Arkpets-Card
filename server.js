@@ -976,8 +976,9 @@ ${ctxStr}${musicSection}先写内心独白，再从独白里挑一个词或意�
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     // think 用 7b：多字段 JSON + 中英混合约束，1.5b 会抄说明/中文填 image_prompt，7b 稳定
-    // keep_alive 避免每次双击都吃冷启动（默认 5min，设 10min 保留更久）
-    body: JSON.stringify({ model: 'qwen2.5:7b', system: NIAN_PERSONA, prompt, stream: false, keep_alive: '10m' }),
+    // keep_alive:0 用完即卸，腾内存给随后的 SD 出图（避免两大模型内存交叉挤兑→卡顿）。
+    // 代价：下次双击 think 冷启动重载 7b，但手动触发不频繁，可接受。
+    body: JSON.stringify({ model: 'qwen2.5:7b', system: NIAN_PERSONA, prompt, stream: false, keep_alive: 0 }),
     signal: AbortSignal.timeout(30000),
   });
   if (!resp.ok) throw new Error(`Ollama HTTP ${resp.status}`);
@@ -1077,6 +1078,22 @@ function moodImagePrompt(v, a) {
   ]);
 }
 
+// 等指定 Ollama 模型从内存卸载（keep_alive:0 后卸载是异步的，需时间释放显存）。
+// 轮询 /api/ps，卸载完即返回；超时兜底不空等；Ollama 不可用直接放行。
+// 目的：think 用的 7b 释放后再启 SD，避免统一内存被两大模型同时挤兑。
+async function waitForOllamaUnload(model = 'qwen2.5:7b', timeoutMs = 3000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    try {
+      const r = await fetch('http://localhost:11434/api/ps', { signal: AbortSignal.timeout(1000) });
+      const loaded = ((await r.json())?.models || []).some(m => (m.name || m.model || '').includes(model));
+      if (!loaded) return true;
+    } catch { return false; }
+    await new Promise(res => setTimeout(res, 200));
+  }
+  return false;
+}
+
 // 调 generate_image.py 出图，返回 data URI；超时 60s（首次冷启动含模型加载）
 function generateImageLocal(imgPrompt, negPrompt) {
   return new Promise((resolve, reject) => {
@@ -1131,7 +1148,8 @@ async function handleEmotionImage(req, res) {
     // composition 决定构图字符串和负向 prompt——scene 不能再禁 wide shot，否则自相矛盾
     const compKey = THINK_COMPOSITION[composition] ? composition : (Math.random() < 0.5 ? 'scene' : 'subject');
     const compStr = THINK_COMPOSITION[compKey];
-    const negBase = 'text, watermark, nsfw, ugly, deformed, bad anatomy, extra limbs, malformed hands, blurry, low quality, duplicate, tiny details, many small objects, photorealistic, 3d render';
+    // 保留暗色和夜景构图。当前 LCM 使用 guidance_scale=1，负向词仅在开启 CFG 时起作用。
+    const negBase = 'text, watermark, nsfw, ugly, deformed, bad anatomy, extra limbs, malformed hands, blurry, low quality, duplicate, tiny details, many small objects, photorealistic, 3d render, fog, haze, gloomy, washed out';
     const negPrompt = compKey === 'scene'
       ? negBase   // scene：去掉 wide shot/panorama/cluttered/busy background，允许大场面
       : `${negBase}, cluttered, busy background, wide shot, panorama`;  // subject：防大场面
@@ -1154,6 +1172,7 @@ async function handleEmotionImage(req, res) {
 
     // 再调 SD 1.5 出图
     try {
+      await waitForOllamaUnload();   // 等 Qwen 7b 释放内存再出图，避免与 SD 内存交叉挤兑
       const dataUri = await generateImageLocal(imgPrompt, negPrompt);
 
       // 存到 emotion_images/，文件名用时间戳，方便回看历史

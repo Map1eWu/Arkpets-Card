@@ -67,11 +67,11 @@
 - Spine WebGL 渲染（Spine 3.8 骨骼模型）
 - Markov 状态机驱动行为：Relax / Move / Sit / Sleep / Interact，外加运行时混合出的 **Sit2**（坐姿 + 上半身放松）
 - 微表情：光标在身边停留会**转头看向**你、在背后会**转身**；拖拽时身体随惯性甩动（程序化叠加，非新美术）
-- 鼠标交互：像素级悬停检测（readPixels），**单击**播放互动动画、**双击**触发特殊动作（Special），可拖拽抛起——释放后受重力下落，落在下落路径上第一条横线上
+- 鼠标交互：像素级悬停检测（readPixels），**单击**播放互动动画，**双击年**触发特殊动作（Special）和心情插画。也可以拖起她再松手，她会落在下方第一条横线上。
 - 睡觉 / 勿扰：设置栏开关；开启后年会**走回床位**休息（不瞬移），勿扰中被拖走也会自己走回
 - 多楼层系统：自动扫描页面 DOM 的可见横向 border 作为「可站立的线」，年会跳上去坐着、再溜达下来
 - 位置持久化：F5 刷新不丢位置（sessionStorage），关闭标签页或点用量栏的 ↺ 按钮重置
-- **情感模型**：valence × arousal 二维情绪引擎，随交互/音乐/时间漂移，偶发在头顶生成心情插画（≤50×50 思想气泡贴纸，本地 Ollama + Stable Diffusion 生成，无需联网）
+- **心情插画**：左键双击醒着的年，她会先在头顶说出独白，再把想到的画面贴在卡片上。模型结合当前情绪（valence × arousal）、时段和可用的歌词，从独白中选取画面意象。模型和操作步骤见[双击年生成心情插画](#双击年生成心情插画)。
 
 ## 快速开始
 
@@ -87,7 +87,7 @@ brew install media-control   # 音乐功能依赖（见下）
 ./start.sh
 ```
 
-`server.js` 在 Electron 主进程内启动，监听 `localhost:3000`。音乐功能额外依赖 `@neteasecloudmusicapienhanced/api`、`jimp` 与 `media-control`；情感/插画功能依赖本地 Ollama（`qwen2.5:7b`）与 Stable Diffusion（DrawThings / A1111）。其余功能无额外依赖。
+`server.js` 在 Electron 主进程内启动，监听 `localhost:3000`。音乐功能额外依赖 `@neteasecloudmusicapienhanced/api`、`jimp` 与 `media-control`。心情插画通过 Python 的 Diffusers 在本机生成，可接入本地 Ollama 生成独白和画面提示词。
 
 > **注意**：停止 card 时请用 `start.sh`（它用 `lsof -ti tcp:3000 -sTCP:LISTEN` 只杀监听方），勿直接 `pkill -f Electron`——VS Code 等也是 Electron 进程，会被误杀。
 
@@ -95,29 +95,39 @@ brew install media-control   # 音乐功能依赖（见下）
 
 ## 本地模型（情感系统）
 
-情感功能涉及三个模型，均**可选**——缺失时自动降级，不影响其他功能。
+情感系统分别使用以下模型。要看到新贴纸，需要准备最后一行的图像模型。
 
-| 用途 | 模型 | 运行方式 | 最低内存 | 降级行为 |
-|------|------|----------|----------|----------|
-| 独白 / 心境 / 图片 prompt | `qwen2.5:7b` | Ollama | ~6 GB | 跳过 LLM，用情绪模板兜底 |
-| 日常闲话 / 单击后续 | `qwen2.5:1.5b` | Ollama | ~2 GB | 直接从原作语录池随机抽取 |
-| 心情插画生成 | `gsdf/Counterfeit-V3.0` + `lcm-lora-sdv1-5` | Python / MPS | ~6 GB | 只出文字气泡，不生成图片 |
+| 用途 | 模型 | 运行方式 | 模型缺失时 |
+|------|------|----------|------------|
+| 年的独白与画面构思 | `qwen2.5:7b` | Ollama | 显示模板短句，继续请求插画 |
+| 日常闲话、备用画面提示词 | `qwen2.5:1.5b` | Ollama | 使用模板 |
+| 心情插画 | `gsdf/Counterfeit-V3.0` + `latent-consistency/lcm-lora-sdv1-5` | Python / MPS | 显示文字，本次不新增贴纸 |
 
-**安装 Ollama 模型：**
+### 双击年生成心情插画
+
+以下步骤使用 Apple Silicon Mac 和 Python 3.13。在项目根目录操作，先完成上方的 npm 依赖安装。这个功能可以直接使用公开模型，无需填写 API 密钥、音乐账号或 GPU 服务器配置。
+
+已有模型时，激活原来的 Python 环境并复用 Hugging Face 缓存。若缓存已归档，先恢复权重、配置和目录结构，再运行下面的单图命令验证。`ollama list` 中已有的文字模型可以跳过 `pull`。
+
+**准备图片模型。** Card 会调用启动环境中的 `python3`。建议使用独立 Python 环境，先运行一次脚本，将底模、配置和 LoRA 下载到本机。这样首次下载不受卡片内 60 秒出图超时的限制。脚本把 PNG 的 Base64 写到标准输出，下面的命令只显示进度和错误。
+
+```bash
+python3.13 -m venv ~/.venvs/arkpets-card
+source ~/.venvs/arkpets-card/bin/activate
+python3 -m pip install torch==2.10.0 diffusers==0.38.0 transformers==4.57.6 accelerate peft==0.19.1 pillow
+python3 generate_image.py --prompt "a blue porcelain teapot in sunlight" > /dev/null
+```
+
+**启用年的独白（可选）。** 安装 Ollama，在一个终端运行 `ollama serve`（已运行可跳过），然后在另一个终端下载文字模型。
 
 ```bash
 ollama pull qwen2.5:7b
-ollama pull qwen2.5:1.5b
+ollama pull qwen2.5:1.5b  # 可选，用于日常闲话
 ```
 
-**安装图像依赖（M 系列 Mac，MPS 加速）：**
+**在卡片里试一次。** 在刚才激活 Python 环境的终端运行 `./start.sh`。设置里的「插画」是**禁止生成**开关，保持关闭即可出图。把鼠标移到醒着的年身上，在 400 毫秒内连续按两次左键。先会看到「让我想想…」和独白，随后出现可拖动的插画贴纸。原图为 4 步生成的 256×256 PNG，保存在 `emotion_images/`，同名提示词记录在 `emotion_prompt/`。
 
-```bash
-pip3 install diffusers transformers accelerate torch pillow peft
-# 首次出图时自动下载模型（~2.5 GB，缓存至 ~/.cache/huggingface）
-```
-
-**纯无模型运行（0 内存开销）：** 关闭 Ollama + 不安装 Python 依赖即可。年的单击会输出原作语录（`NIAN_QUOTES`，10 条硬编码台词），双击无反应。所有其他功能（时钟、天气、音乐、待办、GPU 监控等）不受影响。
+若 7B 返回的画面提示词清理后为空，卡片会保留独白，再尝试由 1.5B 生成提示词。Ollama 不可用时，卡片会用情绪模板继续出图。若只想看文字，可以打开「插画」禁用开关。图像环境缺失或出图失败时，文字气泡仍会收起，本次不会新增贴纸。
 
 ## 音乐
 
